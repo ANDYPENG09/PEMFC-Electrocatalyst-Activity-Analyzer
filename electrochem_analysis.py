@@ -118,18 +118,71 @@ def sweeps(E, j):
     x, y = np.asarray(E, float), np.asarray(j, float)
     if len(x) != len(y) or len(x) < 2 or not (np.isfinite(x).all() and np.isfinite(y).all()):
         raise ValueError("Invalid CV points")
-    out, start, direction = [], 0, 0
-    for i in range(1, len(x)):
-        sign = np.sign(x[i]-x[i-1])
-        if sign and direction and sign != direction:
-            if i-start >= 3:
-                out.append((x[start:i], y[start:i]))
-            start = i-1
-        if sign:
-            direction = sign
-    if len(x)-start >= 3:
+    span = float(np.max(x) - np.min(x))
+    if span <= 0:
+        return []
+    hyst = min(0.015, span * 0.05)
+    vals = x.tolist()
+    out = []
+    start = direction = 0
+    min_val = max_val = extreme_val = vals[0]
+    min_idx = max_idx = extreme_idx = 0
+    for i in range(1, len(vals)):
+        v = vals[i]
+        if direction == 0:
+            if v < min_val:
+                min_val, min_idx = v, i
+            if v > max_val:
+                max_val, max_idx = v, i
+            if v - min_val >= hyst:
+                direction, start, extreme_val, extreme_idx = 1, min_idx, v, i
+            elif max_val - v >= hyst:
+                direction, start, extreme_val, extreme_idx = -1, max_idx, v, i
+        elif direction == 1:
+            if v >= extreme_val:
+                extreme_val, extreme_idx = v, i
+            elif extreme_val - v >= hyst:
+                if extreme_idx - start + 1 >= 3:
+                    out.append((x[start:extreme_idx + 1], y[start:extreme_idx + 1]))
+                start, direction, extreme_val, extreme_idx = extreme_idx, -1, v, i
+        else:
+            if v <= extreme_val:
+                extreme_val, extreme_idx = v, i
+            elif v - extreme_val >= hyst:
+                if extreme_idx - start + 1 >= 3:
+                    out.append((x[start:extreme_idx + 1], y[start:extreme_idx + 1]))
+                start, direction, extreme_val, extreme_idx = extreme_idx, 1, v, i
+    if direction != 0 and len(vals) - start >= 3:
         out.append((x[start:], y[start:]))
     return out
+
+
+def _cv_segments(potentials, currents, starts):
+    if len(potentials) != len(currents) or len(potentials) < 2 or not (
+            np.isfinite(potentials).all() and np.isfinite(currents).all()):
+        raise ValueError("Invalid CV points")
+    if not isinstance(starts, list) or not starts:
+        return sweeps(potentials, currents)
+    n = len(potentials)
+    if not all(type(s) is int and 0 <= s < n and (not i or s > starts[i - 1]) for i, s in enumerate(starts)):
+        return sweeps(potentials, currents)
+    idx = starts[:-1] if starts[-1] == n - 1 else list(starts)
+    if not idx:
+        return sweeps(potentials, currents)
+    if idx[0] != 0:
+        idx = [0] + idx
+    if len(idx) < 2:
+        return sweeps(potentials, currents)
+    return [(potentials[start:end + 1], currents[start:end + 1])
+            for start, end in zip(idx, idx[1:] + [n - 1])]
+
+
+def _anodic_sweep(x, y):
+    max_idx = int(np.argmax(x))
+    min_idx = int(np.argmin(x[:max_idx + 1]))
+    sub_x, sub_y = x[min_idx:max_idx + 1], y[min_idx:max_idx + 1]
+    keep = np.r_[True, sub_x[1:] > np.maximum.accumulate(sub_x[:-1])]
+    return sub_x[keep], sub_y[keep]
 
 
 def hupd_region(x, y, lo, hi, baseline):
@@ -172,19 +225,14 @@ def cv_analysis(cv, loading):
         return dict(ecsa_m2_g=None, stability_fraction=None, anodic_sweeps=0)
     requested_lo, requested_hi = cv.get("hupd_range_V", [0.05, 0.4])
     rate, q = cv.get("scan_rate_V_s", 0.02), cv.get("q_mC_cm2", 0.21)
-    if not np.isfinite([rate,q,requested_lo,requested_hi]).all() or rate <= 0 or q <= 0 or requested_lo >= requested_hi:
+    trim_tol = cv.get("endpoint_trim_V", 0.1)
+    if trim_tol is None:
+        trim_tol = 0.1
+    if (not np.isfinite([rate, q, requested_lo, requested_hi, trim_tol]).all() or
+            rate <= 0 or q <= 0 or requested_lo >= requested_hi or trim_tol < 0):
         raise ValueError("Invalid CV integration parameters")
     potentials, currents = np.asarray(cv["E"], float), np.asarray(cv["j"], float)
-    starts = cv.get("segment_starts")
-    if (isinstance(starts, list) and len(starts) >= 2 and starts[0] == 0 and
-            all(type(start) is int and start < len(potentials)-1 and
-                (not i or start > starts[i-1]) for i, start in enumerate(starts))):
-        if len(potentials) != len(currents) or not (np.isfinite(potentials).all() and np.isfinite(currents).all()):
-            raise ValueError("Invalid CV points")
-        segments = [(potentials[start:end+1], currents[start:end+1])
-                    for start, end in zip(starts, starts[1:]+[len(potentials)-1])]
-    else:
-        segments = sweeps(potentials, currents)
+    segments = _cv_segments(potentials, currents, cv.get("segment_starts"))
     cycle_number = cv.get("cycle_number")
     cycle_indices = None
     if cycle_number is not None:
@@ -198,23 +246,23 @@ def cv_analysis(cv, loading):
         cycle_indices = cycles[cycle_number-1]
     fields = {"cycle_number":cycle_number} if cycle_indices else {}
     branches = []
+    requested_span = requested_hi - requested_lo
     for index, (x, y) in enumerate(segments):
         if x[-1] <= x[0]:
             continue
-        lo, hi = max(x[0], requested_lo), min(x[-1], requested_hi)
+        xs, ys = _anodic_sweep(x, y)
+        min_v, max_v = float(xs[0]), float(xs[-1])
+        lo, hi = max(min_v, requested_lo), min(max_v, requested_hi)
         if lo >= hi:
             continue
-        if x[0] > requested_lo or x[-1] < requested_hi:
+        if min_v > requested_lo or max_v < requested_hi:
             if cv.get("allow_endpoint_trim") is not True:
                 continue
-            first_step = x[(x>x[0]) & (x<=x[-1])][0] - x[0]
-            last_step = x[-1] - x[(x<x[-1]) & (x>=x[0])][-1]
-            if (x[0] - requested_lo > min(first_step, 0.005) + 1e-12 or
-                    requested_hi - x[-1] > min(last_step, 0.005) + 1e-12):
+            if (min_v - requested_lo > trim_tol + 1e-12 or
+                    requested_hi - max_v > trim_tol + 1e-12 or
+                    (hi - lo) < 0.5 * requested_span - 1e-12):
                 continue
-        bounded = np.where(x<=x[-1], x, -np.inf)
-        keep = np.r_[True, bounded[1:] > np.maximum.accumulate(bounded[:-1])]
-        branches.append((x[keep], y[keep], lo, hi, index))
+        branches.append((xs, ys, lo, hi, index))
     selected = (next((branch for branch in branches if branch[-1] in cycle_indices), None)
                 if cycle_indices else (branches[-1] if branches else None))
     if selected is None:
@@ -247,6 +295,60 @@ def cv_analysis(cv, loading):
                 SH_mA_V_cm2=sh, baseline_mA_cm2=float(endpoints[1]),
                 baseline_endpoints_mA_cm2=endpoints.tolist(),
                 hupd_requested_range_V=[requested_lo, requested_hi], hupd_effective_range_V=[lo, hi], **fields)
+
+
+def suggest_hupd_range(cv, dl_range_V=(0.3, 0.55), min_lower_V=0.05):
+    """Suggest Hupd bounds using the 5-point-median double-layer minimum in dl_range_V."""
+    if not cv:
+        return None
+    dl_lo, dl_hi = dl_range_V
+    if not np.isfinite([dl_lo, dl_hi, min_lower_V]).all() or dl_lo >= dl_hi:
+        raise ValueError("Invalid double-layer search range")
+    potentials, currents = np.asarray(cv["E"], float), np.asarray(cv["j"], float)
+    segments = _cv_segments(potentials, currents, cv.get("segment_starts"))
+    anodic = [seg for seg in segments if seg[0][-1] > seg[0][0]]
+    cycle_number = cv.get("cycle_number")
+    cycle_indices = None
+    if cycle_number is not None:
+        cycles = []
+        for i in range(0, len(segments) - 1, 2):
+            a, b = segments[i][0], segments[i + 1][0]
+            if (a[-1] - a[0]) * (b[-1] - b[0]) < 0 and a[-1] == b[0]:
+                cycles.append((i, i + 1))
+        if type(cycle_number) is not int or not 1 <= cycle_number <= len(cycles):
+            raise ValueError("Selected CV cycle unavailable")
+        cycle_indices = cycles[cycle_number - 1]
+    chosen = None
+    if cycle_indices is not None:
+        seg = next((segments[i] for i in cycle_indices if segments[i][0][-1] > segments[i][0][0]), None)
+        if seg is not None:
+            chosen = _anodic_sweep(seg[0], seg[1])
+    else:
+        for seg in reversed(anodic):
+            cand = _anodic_sweep(seg[0], seg[1])
+            if np.any((cand[0] >= dl_lo) & (cand[0] <= dl_hi)) and float(cand[0][0]) < dl_hi:
+                chosen = cand
+                break
+        if chosen is None and anodic:
+            chosen = _anodic_sweep(anodic[-1][0], anodic[-1][1])
+    if chosen is None:
+        return None
+    xs, ys = chosen
+    smooth = np.array([float(np.median(ys[max(0, i - 2):i + 3])) for i in range(len(ys))])
+    best = None
+    for i, e in enumerate(xs):
+        if dl_lo <= e <= dl_hi and (best is None or smooth[i] < smooth[best]):
+            best = i
+    if best is None:
+        return None
+    hi = float(xs[best])
+    lo = max(float(min_lower_V), float(xs[0]))
+    if lo >= hi:
+        return None
+    fields = {"cycle_number": cycle_number} if cycle_indices else {}
+    return dict(hupd_range_V=[lo, hi], baseline_mA_cm2=float(ys[best]),
+                measured_range_V=[float(xs[0]), float(xs[-1])],
+                dl_search_range_V=[float(dl_lo), float(dl_hi)], **fields)
 
 
 def fit_line(x, y):

@@ -31,4 +31,13 @@ assert.throws(()=>a.cvAnalysis({E:[0,.1,.2],j:[-1,1.1,-.8],hupd_range_V:[0,.2],b
 // Large curves should not hit the engine's argument-count limit.
 const E=Array.from({length:150000},(_,i)=>i/149999),j=E.map(e=>-6/(1+Math.exp((e-.85)/.025)));
 assert(a.plateau(E,j));
-console.log('Core regressions passed: interpolation boundaries, logarithmic lookup, 150000-point plateau.');
+// Noisy CV sweeps stay intact and dense-step CVs trim up to 100 mV per side (>=50% overlap).
+const noisyE=[],noisyJ=[];
+for(let i=0;i<=800;i++){const e=0.06+i*0.0005+(i%2?0.00015:-0.00015);noisyE.push(e);noisyJ.push(0.1+0.5*Math.exp(-(((e-0.16)/0.06)**2)));}
+for(let i=1;i<=800;i++){const e=0.46-i*0.0005+(i%2?0.00015:-0.00015);noisyE.push(e);noisyJ.push(-0.1);}
+assert.equal(a.sweeps(noisyE,noisyJ).length,2);
+const denseRes=a.cvAnalysis({E:noisyE,j:noisyJ,hupd_range_V:[0.05,0.4],allow_endpoint_trim:true},0.02);
+assert(denseRes.ecsa_m2_g>0);
+assert(Math.abs(denseRes.hupd_effective_range_V[0]-0.06)<0.001);
+assert.equal(a.cvCycles([0,.2,.4,.2,0],[0,1,0,0,0],[0,2,4]).length,1);
+console.log('Core regressions passed: interpolation boundaries, logarithmic lookup, 150000-point plateau, noisy CV sweeps.');

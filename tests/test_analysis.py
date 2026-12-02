@@ -61,11 +61,81 @@ class AnalysisTests(unittest.TestCase):
         self.assertAlmostEqual(result["baseline_endpoints_mA_cm2"][0], .2*.002/.352)
         reference = {**cv, "hupd_range_V":[.052,.4], "baseline_endpoints_mA_cm2":result["baseline_endpoints_mA_cm2"]}
         self.assertAlmostEqual(result["SH_mA_V_cm2"], cv_analysis(reference,.02)["SH_mA_V_cm2"])
-        self.assertIsNone(cv_analysis({**cv, "hupd_range_V":[.04,.402]},.02)["ecsa_m2_g"])
+        # Gap beyond 100 mV tolerance or <50% overlap is still rejected.
+        self.assertIsNone(cv_analysis({**cv, "hupd_range_V":[-.06,.402]},.02)["ecsa_m2_g"])
+        self.assertIsNone(cv_analysis({**cv, "hupd_range_V":[.05,.402], "endpoint_trim_V":.001},.02)["ecsa_m2_g"])
+        self.assertIsNone(cv_analysis({**cv, "hupd_range_V":[.0,.09]},.02)["ecsa_m2_g"])
         program = "const a=require('./web/analysis.js');console.log(JSON.stringify(a.cvAnalysis(JSON.parse(process.argv[1]),.02)))"
         browser = json.loads(subprocess.run(["node","-e",program,json.dumps(cv)],capture_output=True,text=True,cwd=ROOT,check=True).stdout)
         self.assertEqual(browser["hupd_effective_range_V"], result["hupd_effective_range_V"])
         self.assertAlmostEqual(browser["ecsa_m2_g"], result["ecsa_m2_g"])
+
+    def test_dense_noisy_and_boundary_overshoot_cv_parity(self):
+        # Dense 0.5 mV step starting at 0.08 V with +/-0.3 mV potential jitter across 2 cycles.
+        rng = np.random.default_rng(7)
+        up = np.linspace(0.08, 1.0, 1841)
+        down = np.linspace(0.9995, 0.08, 1840)
+        e = np.concatenate([up, down, up, down])
+        j_up = 0.05 + 0.4 * np.exp(-((up - 0.16) / 0.06) ** 2)
+        j_dn = -0.05 - 0.4 * np.exp(-((down - 0.16) / 0.06) ** 2)
+        j = np.concatenate([j_up, j_dn, j_up, j_dn])
+        e_noisy = (e + rng.uniform(-0.0003, 0.0003, size=e.size)).tolist()
+        cv = dict(E=e_noisy, j=j.tolist(), hupd_range_V=[0.05, 0.4],
+                  allow_endpoint_trim=True, cycle_number=2)
+        result = cv_analysis(cv, 0.02)
+        self.assertIsNotNone(result["ecsa_m2_g"])
+        self.assertGreater(result["ecsa_m2_g"], 0)
+        self.assertEqual(result["cycle_number"], 2)
+        self.assertAlmostEqual(result["hupd_effective_range_V"][0], 0.08, delta=0.001)
+        self.assertEqual(result["hupd_effective_range_V"][1], 0.4)
+        program = "const fs=require('fs'),a=require('./web/analysis.js');console.log(JSON.stringify(a.cvAnalysis(JSON.parse(fs.readFileSync(0,'utf8')),.02)))"
+        browser = json.loads(subprocess.run(["node","-e",program],input=json.dumps(cv),capture_output=True,text=True,cwd=ROOT,check=True).stdout)
+        self.assertAlmostEqual(browser["ecsa_m2_g"], result["ecsa_m2_g"], places=8)
+        self.assertEqual(browser["hupd_effective_range_V"], result["hupd_effective_range_V"])
+
+        # PAAX segment_starts containing trailing final index and slight boundary overshoot.
+        overshoot = dict(
+            E=[0.055, 0.050, 0.15, 0.402, 0.398, 0.20, 0.055],
+            j=[0.0, 0.0, 1.0, 0.0, 0.0, -0.5, 0.0],
+            segment_starts=[0, 4, 6],
+            hupd_range_V=[0.05, 0.4],
+            baseline_mA_cm2=0.0,
+        )
+        res_over = cv_analysis(overshoot, 0.02)
+        self.assertEqual(res_over["hupd_effective_range_V"], [0.05, 0.4])
+        self.assertGreater(res_over["SH_mA_V_cm2"], 0)
+        js_over = json.loads(subprocess.run(["node","-e",program],input=json.dumps(overshoot),capture_output=True,text=True,cwd=ROOT,check=True).stdout)
+        self.assertAlmostEqual(js_over["SH_mA_V_cm2"], res_over["SH_mA_V_cm2"], places=10)
+
+        # iR-compensated CV where cathodic HER current at the 0.052 V vertex shifts E_ir[0] above E_ir[1].
+        ir_cv = dict(
+            E=[0.50, 1.20, 0.0546, 0.0535, 0.058, 0.15, 0.40, 1.20, 0.0546],
+            j=[0.1, 0.5, -0.5, 0.05, 0.2, 0.42, 0.16, 0.5, -0.5],
+            segment_starts=[0, 1, 2, 7],
+            hupd_range_V=[0.05, 0.4],
+            allow_endpoint_trim=True,
+            cycle_number=2,
+        )
+        res_ir = cv_analysis(ir_cv, 0.02)
+        self.assertEqual(res_ir["hupd_effective_range_V"], [0.0535, 0.4])
+        self.assertGreater(res_ir["ecsa_m2_g"], 0)
+        js_ir = json.loads(subprocess.run(["node","-e",program],input=json.dumps(ir_cv),capture_output=True,text=True,cwd=ROOT,check=True).stdout)
+        self.assertEqual(js_ir["hupd_effective_range_V"], res_ir["hupd_effective_range_V"])
+        self.assertAlmostEqual(js_ir["ecsa_m2_g"], res_ir["ecsa_m2_g"], places=10)
+
+        # Auto double-layer minimum suggestion matches between Python and JS.
+        from electrochem_analysis import suggest_hupd_range
+        dl_e = np.linspace(0.052, 0.70, 130)
+        dl_j = 0.1 + 0.35 * np.exp(-((dl_e - 0.16) / 0.06) ** 2) + 0.4 * (dl_e - 0.45) ** 2
+        dl_cv = dict(E=dl_e.tolist(), j=dl_j.tolist())
+        py_sug = suggest_hupd_range(dl_cv)
+        self.assertIsNotNone(py_sug)
+        self.assertAlmostEqual(py_sug["hupd_range_V"][0], 0.052, places=6)
+        self.assertAlmostEqual(py_sug["hupd_range_V"][1], 0.45, delta=0.015)
+        sug_prog = "const fs=require('fs'),a=require('./web/analysis.js');console.log(JSON.stringify(a.suggestHupdRange(JSON.parse(fs.readFileSync(0,'utf8')))))"
+        js_sug = json.loads(subprocess.run(["node","-e",sug_prog],input=json.dumps(dl_cv),capture_output=True,text=True,cwd=ROOT,check=True).stdout)
+        self.assertEqual(js_sug["hupd_range_V"], py_sug["hupd_range_V"])
+        self.assertAlmostEqual(js_sug["baseline_mA_cm2"], py_sug["baseline_mA_cm2"], places=10)
 
     def test_example_orr_figure_matches_calculator(self):
         from generate_doc_figures import example_curves

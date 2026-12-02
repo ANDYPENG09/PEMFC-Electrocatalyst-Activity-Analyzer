@@ -105,10 +105,36 @@ const tick=()=>new Promise(r=>setTimeout(r,20));
  el('cvTrimBounds').checked=false;click('cvBtn');assert.equal(el('o_ecsa').textContent,'—');
  assert.equal(el('cvUseCoveredRange').hidden,false);assert(el('cvPlotFull').querySelector('svg'));
  click('cvUseCoveredRange');assert.equal(el('hlo').value,'0.052');assert(Number(el('o_ecsa').textContent)>0);
- el('cvTrimBounds').checked=true;el('hlo').value='0.04';click('cvBtn');
+ el('cvTrimBounds').checked=true;el('hlo').value='-0.06';click('cvBtn');
  assert.equal(el('cvUseCoveredRange').hidden,false);assert.equal(el('o_ecsa').textContent,'—');
  el('cvText').dispatchEvent(new w.Event('input'));assert.equal(el('cvUseCoveredRange').hidden,true);
- el('vrate').value='0.02';el('hlo').value='0.05';
+ // Dense 0.5 mV step CV starting at 0.08 V with sub-mV ADC jitter auto-fits cleanly.
+ const denseRows=[];let seed=17;
+ const jitter=()=>{seed=(seed*1664525+1013904223)>>>0;return (seed/4294967296-0.5)*0.0004;};
+ for(let c=0;c<2;c++){
+   for(let i=0;i<=840;i++){const e=0.08+i*0.0005;denseRows.push(`${(e+jitter()).toFixed(6)},${(1e-5+5e-5*Math.exp(-(((e-0.16)/0.06)**2))).toExponential(5)}`);}
+   for(let i=1;i<=840;i++){const e=0.50-i*0.0005;denseRows.push(`${(e+jitter()).toFixed(6)},${(-1e-5-5e-5*Math.exp(-(((e-0.16)/0.06)**2))).toExponential(5)}`);}
+ }
+ el('hlo').value='0.05';el('hhi').value='0.40';el('vrate').value='0.02';
+ el('cvText').value=denseRows.join('\n');el('cvText').dispatchEvent(new w.Event('input'));
+ click('cvBtn');assert(Number(el('o_ecsa').textContent)>0,el('cvMsg').textContent);
+ assert.equal(el('cvCycle').value,'2');assert(el('cvMsg').textContent.includes('0.05–0.4 V'));
+ // Mid-potential start CV (0.40 -> 1.0 -> 0.05 -> 0.40) falls back to the trailing Hupd sweep.
+ const midE=[0.4,0.7,1.0,0.7,0.4,0.2,0.05,0.15,0.25,0.4];
+ const midI=[1e-5,2e-5,3e-5,-2e-5,-1e-5,-3e-5,-1e-5,5e-5,3e-5,1e-5];
+ el('cvText').value=midE.map((e,i)=>`${e},${midI[i]}`).join('\n');el('cvText').dispatchEvent(new w.Event('input'));
+ click('cvBtn');assert(Number(el('o_ecsa').textContent)>0,el('cvMsg').textContent);
+ assert.equal(el('cvCycle').value,'');
+ // Optional Auto Hupd Limits locates the double-layer minimum near 0.45 V without changing default behavior.
+ const dlRows=[];
+ for(let i=0;i<=130;i++){const e=0.052+i*0.005;const j=0.1+0.35*Math.exp(-(((e-0.16)/0.06)**2))+0.4*((e-0.45)**2);dlRows.push(`${e.toFixed(4)},${(j*0.19625/1000).toExponential(5)}`);}
+ el('cvText').value=dlRows.join('\n');el('cvText').dispatchEvent(new w.Event('input'));
+ el('hlo').value='0.05';el('hhi').value='0.40';
+ click('cvAutoBounds');
+ assert(Math.abs(Number(el('hlo').value)-0.052)<1e-6);
+ assert(Math.abs(Number(el('hhi').value)-0.45)<0.015,el('hhi').value);
+ assert(Number(el('o_ecsa').textContent)>0,el('cvMsg').textContent);
+ el('vrate').value='0.02';el('hlo').value='0.05';el('hhi').value='0.40';
  click('cvClear');click('lsvClear');click('n2Clear');
 
  // The plot and integration both use the second recorded pair, with all points retained.

@@ -56,19 +56,63 @@ const ECAnalysis = (() => {
   function kinetic(j,jl){return j===null||jl===null||j>=0||jl>=0||Math.abs(j)>=Math.abs(jl)?null:Math.abs(j)*Math.abs(jl)/(Math.abs(jl)-Math.abs(j));}
   function sweeps(x,y){
     if(x.length!==y.length||x.length<2||!x.every(Number.isFinite)||!y.every(Number.isFinite))throw Error('Invalid CV points');
-    const out=[];let start=0,direction=0;
-    for(let i=1;i<x.length;i++){const sign=Math.sign(x[i]-x[i-1]);if(sign&&direction&&sign!==direction){if(i-start>=3)out.push([x.slice(start,i),y.slice(start,i)]);start=i-1;}if(sign)direction=sign;}
-    if(x.length-start>=3)out.push([x.slice(start),y.slice(start)]);return out;
+    let lo=x[0],hi=x[0];
+    for(let i=1;i<x.length;i++){if(x[i]<lo)lo=x[i];if(x[i]>hi)hi=x[i];}
+    const span=hi-lo;
+    if(span<=0)return [];
+    const hyst=Math.min(0.015,span*0.05);
+    const out=[];
+    let start=0,direction=0,minVal=x[0],minIdx=0,maxVal=x[0],maxIdx=0,extremeVal=x[0],extremeIdx=0;
+    for(let i=1;i<x.length;i++){
+      const v=x[i];
+      if(direction===0){
+        if(v<minVal){minVal=v;minIdx=i;}
+        if(v>maxVal){maxVal=v;maxIdx=i;}
+        if(v-minVal>=hyst){direction=1;start=minIdx;extremeVal=v;extremeIdx=i;}
+        else if(maxVal-v>=hyst){direction=-1;start=maxIdx;extremeVal=v;extremeIdx=i;}
+      }else if(direction===1){
+        if(v>=extremeVal){extremeVal=v;extremeIdx=i;}
+        else if(extremeVal-v>=hyst){
+          if(extremeIdx-start+1>=3)out.push([x.slice(start,extremeIdx+1),y.slice(start,extremeIdx+1)]);
+          start=extremeIdx;direction=-1;extremeVal=v;extremeIdx=i;
+        }
+      }else{
+        if(v<=extremeVal){extremeVal=v;extremeIdx=i;}
+        else if(v-extremeVal>=hyst){
+          if(extremeIdx-start+1>=3)out.push([x.slice(start,extremeIdx+1),y.slice(start,extremeIdx+1)]);
+          start=extremeIdx;direction=1;extremeVal=v;extremeIdx=i;
+        }
+      }
+    }
+    if(direction!==0&&x.length-start>=3)out.push([x.slice(start),y.slice(start)]);
+    return out;
   }
   function cvSegments(x,y,starts){
-    if(!Array.isArray(starts)||starts[0]!==0||starts.length<2||!starts.every((i,k)=>Number.isInteger(i)&&i<x.length-1&&(!k||i>starts[k-1])))return sweeps(x,y);
-    if(x.length!==y.length||!x.every(Number.isFinite)||!y.every(Number.isFinite))throw Error('Invalid CV points');
-    return starts.map((start,i)=>{
-      const end=(starts[i+1]??(x.length-1))+1;
+    if(x.length!==y.length||x.length<2||!x.every(Number.isFinite)||!y.every(Number.isFinite))throw Error('Invalid CV points');
+    if(!Array.isArray(starts)||!starts.length)return sweeps(x,y);
+    let idx=starts.filter(i=>Number.isInteger(i)&&i>=0&&i<x.length);
+    if(idx.length!==starts.length||!idx.every((v,k)=>!k||v>idx[k-1]))return sweeps(x,y);
+    if(idx.at(-1)===x.length-1)idx=idx.slice(0,-1);
+    if(!idx.length)return sweeps(x,y);
+    if(idx[0]!==0)idx=[0,...idx];
+    if(idx.length<2)return sweeps(x,y);
+    return idx.map((start,i)=>{
+      const end=(idx[i+1]??(x.length-1))+1;
       return [x.slice(start,end),y.slice(start,end)];
     });
   }
   const isAnodic=([x])=>x.at(-1)>x[0];
+  function anodicSweep(x,y){
+    let maxIdx=0;
+    for(let i=1;i<x.length;i++)if(x[i]>x[maxIdx])maxIdx=i;
+    let minIdx=0;
+    for(let i=1;i<=maxIdx;i++)if(x[i]<x[minIdx])minIdx=i;
+    const xs=[x[minIdx]],ys=[y[minIdx]];
+    for(let i=minIdx+1;i<=maxIdx;i++){
+      if(x[i]>xs.at(-1)){xs.push(x[i]);ys.push(y[i]);}
+    }
+    return [xs,ys];
+  }
   function pairCycles(segments){
     const cycles=[];
     for(let i=0;i+1<segments.length;i+=2){
@@ -105,17 +149,18 @@ const ECAnalysis = (() => {
   function cvAnalysis(cv,loading,details){
     const empty={ecsa_m2_g:null,stability_fraction:null,anodic_sweeps:0};if(!cv)return empty;
     const [requestedLo,requestedHi]=cv.hupd_range_V||[0.05,0.4],rate=cv.scan_rate_V_s??0.02,q=cv.q_mC_cm2??0.21;
-    if(![rate,q,requestedLo,requestedHi].every(Number.isFinite)||rate<=0||q<=0||requestedLo>=requestedHi)throw Error('Invalid CV integration parameters');
+    const trimTol=cv.endpoint_trim_V??0.1;
+    if(![rate,q,requestedLo,requestedHi,trimTol].every(Number.isFinite)||rate<=0||q<=0||requestedLo>=requestedHi||trimTol<0)throw Error('Invalid CV integration parameters');
     const segments=cvSegments(cv.E,cv.j,cv.segment_starts),anodic=segments.filter(isAnodic);
     const cycleNumber=cv.cycle_number??null;
     const cycle=cycleNumber===null?null:pairCycles(segments)[cycleNumber-1];
     if(cycleNumber!==null&&(!Number.isInteger(cycleNumber)||!cycle))throw Error('Selected CV cycle unavailable / 所选 CV 圈次不存在');
     if(details&&cycle)details.cycle=cycle;
-    const branches=[];
+    const branches=[],requestedSpan=requestedHi-requestedLo;
     let bestOverlap=0;
     for(const segment of anodic){
-      const [x,y]=segment;
-      const min=x[0],max=x.at(-1),lo=Math.max(min,requestedLo),hi=Math.min(max,requestedHi);
+      const [xs,ys]=anodicSweep(segment[0],segment[1]);
+      const min=xs[0],max=xs.at(-1),lo=Math.max(min,requestedLo),hi=Math.min(max,requestedHi);
       if(details&&(!cycle||cycle.includes(segment))&&hi-lo>=bestOverlap){
         bestOverlap=hi-lo;
         details.measuredRange=[min,max];
@@ -124,19 +169,14 @@ const ECAnalysis = (() => {
       if(lo>=hi)continue;
       if(min>requestedLo||max<requestedHi){
         if(cv.allow_endpoint_trim!==true)continue;
-        const firstStep=x.find(v=>v>min&&v<=max)-min,lastStep=max-x.findLast(v=>v<max&&v>=min);
-        if(min-requestedLo>Math.min(firstStep,0.005)+1e-12||requestedHi-max>Math.min(lastStep,0.005)+1e-12)continue;
-      }
-      const xs=[min],ys=[y[0]];
-      for(let i=1;i<x.length;i++){
-        if(x[i]>xs.at(-1)&&x[i]<=max){xs.push(x[i]);ys.push(y[i]);}
+        if(min-requestedLo>trimTol+1e-12||requestedHi-max>trimTol+1e-12||(hi-lo)<0.5*requestedSpan-1e-12)continue;
       }
       branches.push({x:xs,y:ys,lo,hi,segment});
     }
     const selected=cycle?branches.find(branch=>cycle.includes(branch.segment)):branches.at(-1);
     if(details&&!details.measuredRange){
-      const sweep=(cycle?cycle.find(isAnodic):anodic.at(-1))?.[0];
-      if(sweep)details.measuredRange=[sweep[0],sweep.at(-1)];
+      const sweep=cycle?cycle.find(isAnodic):anodic.at(-1);
+      if(sweep){const [xs]=anodicSweep(sweep[0],sweep[1]);details.measuredRange=[xs[0],xs.at(-1)];}
     }
     if(!selected)return {...empty,...(cycle?{cycle_number:cycleNumber}:{})};
     if(Object.hasOwn(cv,'baseline_endpoints_mA_cm2')&&Object.hasOwn(cv,'baseline_mA_cm2'))throw Error('Specify one CV baseline, not both horizontal and sloped');
@@ -154,6 +194,37 @@ const ECAnalysis = (() => {
     let stability=null;
     if(branches.length>=2){const [a,b]=branches.slice(-2),l=Math.max(a.x[0],b.x[0]),h=Math.min(a.x.at(-1),b.x.at(-1));if(l<h){const grid=Array.from({length:101},(_,i)=>l+(h-l)*i/100),ya=grid.map(v=>interp(a.x,a.y,v,Infinity)),yb=grid.map(v=>interp(b.x,b.y,v,Infinity));stability=Math.sqrt(mean(ya.map((v,i)=>(v-yb[i])**2)))/Math.max(Math.sqrt(mean(yb.map(v=>v*v))),1e-12);}}
     return {ecsa_m2_g:loading&&sh>0?100*sh/(q*rate*loading*1000):null,stability_fraction:stability,anodic_sweeps:branches.length,SH_mA_V_cm2:sh,baseline_mA_cm2:endpoints[1],baseline_endpoints_mA_cm2:endpoints,hupd_requested_range_V:[requestedLo,requestedHi],hupd_effective_range_V:[lo,hi],...(cycle?{cycle_number:cycleNumber}:{})};
+  }
+  function suggestHupdRange(cv,options={}){
+    if(!cv)return null;
+    const [dlLo,dlHi]=options.dl_range_V||[0.3,0.55],minLower=options.min_lower_V??0.05;
+    if(![dlLo,dlHi,minLower].every(Number.isFinite)||dlLo>=dlHi)throw Error('Invalid double-layer search range');
+    const segments=cvSegments(cv.E,cv.j,cv.segment_starts),anodic=segments.filter(isAnodic);
+    const cycleNumber=cv.cycle_number??null;
+    const cycle=cycleNumber===null?null:pairCycles(segments)[cycleNumber-1];
+    if(cycleNumber!==null&&(!Number.isInteger(cycleNumber)||!cycle))throw Error('Selected CV cycle unavailable / 所选 CV 圈次不存在');
+    let chosen=null;
+    if(cycle){
+      const seg=cycle.find(isAnodic);
+      if(seg)chosen=anodicSweep(seg[0],seg[1]);
+    }else{
+      for(let i=anodic.length-1;i>=0;i--){
+        const cand=anodicSweep(anodic[i][0],anodic[i][1]);
+        if(cand[0].some(e=>e>=dlLo&&e<=dlHi)&&cand[0][0]<dlHi){chosen=cand;break;}
+      }
+      if(!chosen&&anodic.length)chosen=anodicSweep(anodic.at(-1)[0],anodic.at(-1)[1]);
+    }
+    if(!chosen)return null;
+    const [xs,ys]=chosen;
+    const smooth=ys.map((_,i)=>median(ys.slice(Math.max(0,i-2),i+3)));
+    let best=-1;
+    for(let i=0;i<xs.length;i++){
+      if(xs[i]>=dlLo&&xs[i]<=dlHi&&(best===-1||smooth[i]<smooth[best]))best=i;
+    }
+    if(best===-1)return null;
+    const hi=xs[best],lo=Math.max(minLower,xs[0]);
+    if(lo>=hi)return null;
+    return {hupd_range_V:[lo,hi],baseline_mA_cm2:ys[best],measured_range_V:[xs[0],xs.at(-1)],dl_search_range_V:[dlLo,dlHi],...(cycle?{cycle_number:cycleNumber}:{})};
   }
   function fitLine(x,y){
     const mx=mean(x),my=mean(y),den=x.reduce((s,v)=>s+(v-mx)**2,0);if(x.length<2||den<1e-24)throw Error('Insufficient independent fit points');
@@ -219,6 +290,6 @@ const ECAnalysis = (() => {
     return rows;
   }
   function exports(analysis){return {'analysis.json':JSON.stringify(analysis,null,2),'results.csv':csv(resultFields,analysis.samples.map(s=>({sample_id:s.sample_id,...s.metrics,qc_status:s.qc.status}))),'processed_cv.csv':csv(cvFields,analysis.samples.flatMap(s=>s.processed_cv)),'processed_orr.csv':csv(orrFields,analysis.samples.flatMap(s=>s.processed_orr)),'summary.csv':csv(summaryFields,summaryRows(analysis))};}
-  return {defaults,plateau,halfWave,kinetic,curve,interp,sweeps,cvCycles,hupdRegion,cvAnalysis,klFit,analyzeSample,analyzeBatch,exports,resultFields,summaryFields,summaryRows};
+  return {defaults,plateau,halfWave,kinetic,curve,interp,sweeps,cvCycles,hupdRegion,cvAnalysis,suggestHupdRange,klFit,analyzeSample,analyzeBatch,exports,resultFields,summaryFields,summaryRows};
 })();
 if(typeof module!=='undefined')module.exports=ECAnalysis;
