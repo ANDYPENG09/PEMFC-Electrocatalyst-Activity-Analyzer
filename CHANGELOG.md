@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.5.3 — 2026-12-02
+
+- Make CV sweep segmentation noise-tolerant (hysteresis turnaround detection), normalize AfterMath `segment_starts`, and extract true anodic `[min, max]` bounds across turning-point overshoots and iR-compensated HER vertices.
+- Relax optional measured-bounds auto-fitting to 100 mV per side (with ≥50% requested window overlap), removing the fragile single-step cap while keeping the default 0.05–0.40 V H-upd convention unchanged.
+- Add an optional **Auto Hupd Limits** (`suggestHupdRange` / `suggest_hupd_range`) button to locate the double-layer minimum in 0.30–0.55 V and fall back to an overlapping cycle/anodic sweep for mid-potential-start CVs.
+
 ## v1.5.2 — 2026-11-23
 
 - Add a staggered PEMFC, CV, and ORR letter pattern to the Editorial Grid header.
